@@ -8,7 +8,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PamRollbackTests(unittest.TestCase):
-    def run_case(self, *, restored=False, conflict=False, system_conflict=False, check=False):
+    def run_case(
+        self,
+        *,
+        restored=False,
+        conflict=False,
+        system_conflict=False,
+        check=False,
+        legacy_gate=False,
+    ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             pam = root / 'pam'
@@ -24,7 +32,14 @@ class PamRollbackTests(unittest.TestCase):
             if system_conflict:
                 (pam / 'system-auth').write_text('customized\n')
             elif not restored:
-                (pam / 'system-auth').write_text('original\nauth [success=ignore default=1] pam_succeed_if.so quiet service = sudo\nauth optional pam_exec.so quiet seteuid /usr/local/sbin/t2-pam-unlock\n')
+                gate = (
+                    'auth [success=ignore default=1] pam_succeed_if.so quiet service = sudo'
+                    if legacy_gate
+                    else 'auth [success=ignore ignore=ignore default=1] pam_succeed_if.so quiet service = sudo'
+                )
+                (pam / 'system-auth').write_text(
+                    f'original\n{gate}\nauth optional pam_exec.so quiet seteuid /usr/local/sbin/t2-pam-unlock\n'
+                )
             before = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
             source = (ROOT / 'tools/rollback-pam.sh').read_text()
             source = source.replace('[[ $EUID -eq 0 ]] || { echo "Run with sudo." >&2; exit 1; }', ':')
@@ -46,6 +61,9 @@ class PamRollbackTests(unittest.TestCase):
 
     def test_restores_managed_stacks(self):
         self.run_case()
+
+    def test_restores_legacy_system_auth_gate(self):
+        self.run_case(legacy_gate=True)
 
     def test_already_restored_original_is_safe_to_resume(self):
         self.run_case(restored=True)
