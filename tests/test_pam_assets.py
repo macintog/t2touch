@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 
-import unittest
 import importlib.util
+import subprocess
+import tempfile
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -231,6 +233,109 @@ class PamAssetTests(unittest.TestCase):
     def test_pam_prompt_restores_the_original_conversation(self):
         source = (ROOT / "src/pam_t2touch_action_prompt.c").read_text()
         self.assertIn("pam_set_item(pamh, PAM_CONV, &context->upstream)", source)
+
+    def test_system_auth_gate_preserves_pam_ignore_during_setcred_and_upgrades_legacy_gate(self):
+        installer = (ROOT / "tools/install-pam.sh").read_text()
+        expected_gate = (
+            "auth [success=ignore ignore=ignore default=1] "
+            "pam_succeed_if.so quiet service = sudo"
+        )
+        legacy_gate = (
+            "auth [success=ignore default=1] "
+            "pam_succeed_if.so quiet service = sudo"
+        )
+        hook = "auth optional pam_exec.so quiet seteuid /usr/local/sbin/t2-pam-unlock"
+        self.assertIn(expected_gate, installer)
+        self.assertIn(legacy_gate, installer)
+
+        stock_system_auth = "\n".join(
+            [
+                "#%PAM-1.0",
+                "auth       required                    pam_faillock.so preauth silent deny=10 unlock_time=120",
+                "-auth      [success=2 default=ignore]  pam_systemd_home.so",
+                "auth       [success=1 default=bad]     pam_unix.so          try_first_pass nullok",
+                "auth       [default=die]               pam_faillock.so authfail deny=10 unlock_time=120",
+                "auth       optional                    pam_permit.so",
+                "auth       required                    pam_env.so",
+                "auth       required                    pam_faillock.so      authsucc",
+                "",
+                "account    required                    pam_unix.so",
+                "session    required                    pam_unix.so",
+                "",
+            ]
+        )
+
+        def run_installer(pam_dir: Path, backups_dir: Path, root: Path):
+            source = installer.replace(
+                '[[ $EUID -eq 0 ]] || { echo "Run with sudo." >&2; exit 1; }', ":"
+            )
+            source = source.replace(
+                'source_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)',
+                f'source_dir="{ROOT}"',
+            )
+            source = source.replace("/var/lib/t2-touchid/pam-backups", str(backups_dir))
+            source = source.replace("/etc/pam.d", str(pam_dir))
+            source = source.replace("/run/lock/t2-touchid-pam.lock", str(root / "lock"))
+            source = source.replace(
+                "/etc/security/t2-touchid-sudo-prompt", str(root / "prompt")
+            )
+            wrapper = (
+                "install() {\n"
+                '  if [[ $1 == -d ]]; then\n'
+                '    mkdir -p "${@: -1}"\n'
+                "  else\n"
+                '    command install -m 0644 "${@: -2}"\n'
+                "  fi\n"
+                "}\n"
+                "chown() { :; }\n"
+                + source
+            )
+            return subprocess.run(
+                ["bash", "-c", wrapper, "fixture"],
+                text=True,
+                capture_output=True,
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pam_dir = root / "pam"
+            backups_dir = root / "backups"
+            pam_dir.mkdir()
+            backups_dir.mkdir()
+            (pam_dir / "sudo").write_text((ROOT / "pam/upstream/sudo.arch").read_text())
+            (pam_dir / "polkit-1").write_text(
+                (ROOT / "pam/upstream/polkit-1.arch").read_text()
+            )
+            (pam_dir / "system-auth").write_text(stock_system_auth)
+
+            # Fresh install inserts the ignore=ignore gate.
+            result = run_installer(pam_dir, backups_dir, root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            installed_text = (pam_dir / "system-auth").read_text()
+            self.assertIn(f"{expected_gate}\n{hook}\n", installed_text)
+            self.assertNotIn(legacy_gate, installed_text)
+            self.assertEqual((backups_dir / "system-auth.original").read_text(), stock_system_auth)
+
+            # Idempotent re-run succeeds without duplicating lines.
+            rerun = run_installer(pam_dir, backups_dir, root)
+            self.assertEqual(rerun.returncode, 0, rerun.stderr)
+            self.assertEqual((pam_dir / "system-auth").read_text(), installed_text)
+
+            # Upgrading an existing legacy gate rewrites it in place and preserves backup.
+            legacy_text = installed_text.replace(expected_gate, legacy_gate)
+            (pam_dir / "system-auth").write_text(legacy_text)
+            upgrade = run_installer(pam_dir, backups_dir, root)
+            self.assertEqual(upgrade.returncode, 0, upgrade.stderr)
+            self.assertEqual((pam_dir / "system-auth").read_text(), installed_text)
+            self.assertEqual((backups_dir / "system-auth.original").read_text(), stock_system_auth)
+
+            # Both legacy and new gate present at once is rejected as a partial/corrupt hook.
+            (pam_dir / "system-auth").write_text(
+                installed_text.replace(expected_gate, f"{legacy_gate}\n{expected_gate}")
+            )
+            corrupt = run_installer(pam_dir, backups_dir, root)
+            self.assertNotEqual(corrupt.returncode, 0)
+            self.assertIn("partial system-auth hook", corrupt.stderr)
 
 
 if __name__ == "__main__":

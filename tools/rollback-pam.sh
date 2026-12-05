@@ -43,7 +43,8 @@ restore_one() {
 
 restore_system_auth() {
   local mode=$1 target=/etc/pam.d/system-auth backup=$backup_dir/system-auth.original
-  local gate='auth [success=ignore default=1] pam_succeed_if.so quiet service = sudo'
+  local gate='auth [success=ignore ignore=ignore default=1] pam_succeed_if.so quiet service = sudo'
+  local legacy_gate='auth [success=ignore default=1] pam_succeed_if.so quiet service = sudo'
   local hook='auth optional pam_exec.so quiet seteuid /usr/local/sbin/t2-pam-unlock'
   local legacy_hook='auth optional pam_exec.so quiet expose_authtok seteuid /usr/local/sbin/t2-pam-unlock'
   local removed=0 line tmp gate_count hook_count
@@ -56,7 +57,7 @@ restore_system_auth() {
     return 0
   fi
   [[ -f $target && ! -L $target ]] || { echo "Unsafe system-auth destination." >&2; exit 1; }
-  gate_count=$(grep -Fxc "$gate" "$target" || true)
+  gate_count=$(grep -Fxc -e "$gate" -e "$legacy_gate" "$target" || true)
   hook_count=$(grep -Fxc -e "$hook" -e "$legacy_hook" "$target" || true)
   [[ $gate_count == 1 && $hook_count == 1 ]] || {
     echo "Refusing to alter a system-auth stack without the exact managed hook." >&2
@@ -65,7 +66,7 @@ restore_system_auth() {
   [[ $mode == check ]] && return 0
   tmp=$(mktemp /etc/pam.d/.system-auth.t2.XXXXXX)
   while IFS= read -r line || [[ -n $line ]]; do
-    if [[ $line == "$gate" || $line == "$hook" || $line == "$legacy_hook" ]]; then
+    if [[ $line == "$gate" || $line == "$legacy_gate" || $line == "$hook" || $line == "$legacy_hook" ]]; then
       ((removed += 1))
     else
       printf '%s\n' "$line" >>"$tmp"

@@ -84,20 +84,25 @@ install_one() {
 
 install_system_auth_hook() {
   local target=/etc/pam.d/system-auth backup=$backup_dir/system-auth.original
-  local gate='auth [success=ignore default=1] pam_succeed_if.so quiet service = sudo'
+  # ignore=ignore prevents pam_succeed_if's PAM_IGNORE during pam_setcred()
+  # without pam_authenticate() (e.g. greetd autologin/greeter) from being
+  # jumped on via default=1 and becoming the stack's return status.
+  local gate='auth [success=ignore ignore=ignore default=1] pam_succeed_if.so quiet service = sudo'
+  local legacy_gate='auth [success=ignore default=1] pam_succeed_if.so quiet service = sudo'
   local hook='auth optional pam_exec.so quiet seteuid /usr/local/sbin/t2-pam-unlock'
   local legacy_hook='auth optional pam_exec.so quiet expose_authtok seteuid /usr/local/sbin/t2-pam-unlock'
   local tmp line line_number=0 unix_line=0 authfail_line=0 authsucc_line=0
   local unix_count=0 authfail_count=0 authsucc_count=0 gate_line=0 hook_line=0
-  local gate_count hook_count legacy_count inserted=0 auth_index=0 auth_invalid=0
+  local gate_count legacy_gate_count hook_count legacy_count inserted=0 auth_index=0 auth_invalid=0
   local mode=${1:-apply}
 
   [[ -f $target ]] || { echo "Missing PAM stack: $target" >&2; exit 1; }
   gate_count=$(grep -Fxc "$gate" "$target" || true)
+  legacy_gate_count=$(grep -Fxc "$legacy_gate" "$target" || true)
   hook_count=$(grep -Fxc "$hook" "$target" || true)
   legacy_count=$(grep -Fxc "$legacy_hook" "$target" || true)
-  [[ $gate_count == 0 && $hook_count == 0 && $legacy_count == 0 ]] || {
-    [[ $gate_count == 1 && $((hook_count + legacy_count)) == 1 ]] || {
+  [[ $gate_count == 0 && $legacy_gate_count == 0 && $hook_count == 0 && $legacy_count == 0 ]] || {
+    [[ $((gate_count + legacy_gate_count)) == 1 && $((hook_count + legacy_count)) == 1 ]] || {
       echo "Refusing to repair a partial system-auth hook automatically." >&2
       exit 1
     }
@@ -114,10 +119,10 @@ install_system_auth_hook() {
       authsucc_line=$line_number
       ((authsucc_count += 1))
     fi
-    [[ $line == "$gate" ]] && gate_line=$line_number
+    [[ $line == "$gate" || $line == "$legacy_gate" ]] && gate_line=$line_number
     [[ $line == "$hook" || $line == "$legacy_hook" ]] && hook_line=$line_number
     if [[ $line =~ ^-?auth[[:space:]] ]] && \
-       [[ $line != "$gate" && $line != "$hook" && $line != "$legacy_hook" ]]; then
+       [[ $line != "$gate" && $line != "$legacy_gate" && $line != "$hook" && $line != "$legacy_hook" ]]; then
       ((auth_index += 1))
       case $auth_index in
         1) [[ $line =~ ^auth[[:space:]]+required[[:space:]]+pam_faillock\.so[[:space:]]+preauth([[:space:]]|$) ]] || auth_invalid=1 ;;
@@ -137,9 +142,11 @@ install_system_auth_hook() {
     echo "Refusing to patch unfamiliar system-auth authentication controls." >&2
     exit 1
   fi
-  if [[ $gate_count == 1 ]]; then
+  if (( gate_count + legacy_gate_count == 1 )); then
     if (( gate_line == authsucc_line + 1 && hook_line == gate_line + 1 )); then
-      [[ $hook_count == 1 || $mode == check ]] && return
+      if [[ $mode == check ]] || (( gate_count == 1 && hook_count == 1 )); then
+        return
+      fi
     else
       echo "Refusing to repair a misplaced system-auth hook automatically." >&2
       exit 1
@@ -150,7 +157,7 @@ install_system_auth_hook() {
   tmp=$(mktemp /etc/pam.d/.system-auth.t2.XXXXXX)
   trap 'rm -f -- "$tmp"' RETURN
   while IFS= read -r line || [[ -n $line ]]; do
-    [[ $line == "$gate" || $line == "$hook" || $line == "$legacy_hook" ]] && continue
+    [[ $line == "$gate" || $line == "$legacy_gate" || $line == "$hook" || $line == "$legacy_hook" ]] && continue
     printf '%s\n' "$line" >>"$tmp"
     if [[ $line =~ ^auth[[:space:]]+required[[:space:]]+pam_faillock\.so[[:space:]]+authsucc([[:space:]]|$) ]]; then
       printf '%s\n' "$gate" >>"$tmp"
