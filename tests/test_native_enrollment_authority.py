@@ -344,6 +344,39 @@ class NativeEnrollmentAuthorityTests(unittest.TestCase):
             "catacomb": {"present": False, "uuid": identifier(0), "hash": "0" * 64},
         }
 
+    def test_lost_first_prepare_discards_only_empty_host_state_on_cold_surface(self):
+        history = self._lost_first_identity_history(component_index=0, staged_files=())
+        store = SimpleNamespace(discard_prepare=mock.Mock(), discard_empty_prepare=mock.Mock())
+        with mock.patch.object(native_enroll.os.path, "lexists",
+                               side_effect=lambda path: Path(path).name == "prepare"):
+            self.assertTrue(native_enroll._discard_recoverable_prepare(
+                store, history, self._cold_live()))
+        store.discard_empty_prepare.assert_called_once_with()
+        store.discard_prepare.assert_not_called()
+
+    def test_lost_first_prepare_preserves_warm_ambiguous_and_committed_state(self):
+        baseline = dict(component_index=0, staged_files=())
+        cold = self._cold_live()
+        warm = {**cold, "per_user_identity_records": [{"user_id": 501}]}
+        variants = [
+            (baseline, warm, False),
+            (baseline, {}, False),
+            ({**baseline, "outcome_unknown_host_commit_possible": True}, cold, False),
+            ({**baseline, "component_index": 1}, cold, False),
+            ({**baseline, "staged_files": (("master.cat", "7" * 64),)}, cold, False),
+            (baseline, cold, True),
+        ]
+        for overrides, live, commit in variants:
+            with self.subTest(overrides=overrides, live=live, commit=commit):
+                history = self._lost_first_identity_history(**overrides)
+                store = SimpleNamespace(discard_prepare=mock.Mock(), discard_empty_prepare=mock.Mock())
+                with mock.patch.object(native_enroll.os.path, "lexists",
+                                       side_effect=lambda path: Path(path).name == "prepare" or commit):
+                    with self.assertRaises(native_enroll.NativeEnrollmentError):
+                        native_enroll._discard_recoverable_prepare(store, history, live)
+                store.discard_prepare.assert_not_called()
+                store.discard_empty_prepare.assert_not_called()
+
     def test_lost_first_identity_discards_staged_user_only_on_empty_surface(
         self,
     ) -> None:

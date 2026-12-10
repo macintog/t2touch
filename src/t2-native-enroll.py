@@ -2061,6 +2061,30 @@ def _discard_recoverable_prepare(
     if lost_first_identity and prepare_pending and not commit_pending:
         store.discard_prepare({user_name}, staged)
         return True
+    # The same cold, empty live surface can follow a lost reply to the
+    # very first user prepare, before any host component was received. Retain
+    # the journal and discard only the validated empty prepare directory.
+    lost_before_first_component = (
+        history.phase is t2_enrollment_journal.EnrollmentPhase.OUTCOME_UNKNOWN
+        and history.terminal_identity_uuid is not None
+        and persistence.phase
+        is t2_enrollment_persistence_journal.PersistencePhase.OUTCOME_UNKNOWN
+        and persistence.outcome_unknown_stage == "prepare"
+        and persistence.outcome_unknown_host_commit_possible is False
+        and persistence.batch_index == 0
+        and persistence.component_index == 0
+        and persistence.staged_files == ()
+        and len(persistence.batches) >= 1
+        and [name for name, _digest in persistence.batches[0]]
+        == [user_name, "master.cat"]
+        and live.get("per_user_identity_records") == []
+        and live.get("global_identity_records") == []
+        and isinstance(live.get("catacomb"), dict)
+        and live["catacomb"].get("present") is False
+    )
+    if lost_before_first_component and prepare_pending and not commit_pending:
+        store.discard_empty_prepare()
+        return True
     exact_cancel_save = (
         history.phase is t2_enrollment_journal.EnrollmentPhase.OUTCOME_UNKNOWN
         and history.terminal_identity_uuid is None
