@@ -98,16 +98,17 @@ class PostCaptureLease:
                     raise EnrollmentPersistenceBridgeError(str(error)) from error
                 # Telemetry has no bearing on persistence, even if repeated.
                 continue
-            # Phase 53 is in the recovered enrollment no-op domain. It was
-            # also observed interleaved with a Catacomb confirmation reply.
-            confirm_phase = (
-                command == t2_catacomb_protocol.COMMAND_CONFIRM_SAVE_CATACOMB
+            # Phase 53 is an asynchronous enrollment no-op. It was observed
+            # during confirmation and, on MacBookPro15,1 / bridgeOS 23.16,
+            # during prepare. Only the correlated reply decides save success.
+            save_phase = (
+                command in (0x3D, 0x3E, 0x3F, 0x4A)
                 and event.version == 1 and event.ordinal == 53
             )
             presence = event.version in (1, 2) and event.ordinal in (63, 64)
             if (event.envelope_type != protocol.SERVICE_STATUS or
-                    not (presence or confirm_phase) or
-                    (confirm_phase and event.payload !=
+                    not (presence or save_phase) or
+                    (save_phase and event.payload !=
                      protocol.STATUS_PAYLOAD_HEADER.pack(event.ordinal, 0))):
                 # Report only protocol header fields, never callback data.
                 raise EnrollmentPersistenceBridgeError(
@@ -138,6 +139,7 @@ class EnrollmentPersistenceBridgeTransport:
     """One same-generation transport for user/master then bio-lockout."""
 
     def __init__(self, lease, *, protocol_version: int, connection_generation: str):
+        lease = PostCaptureLease(lease)
         self._catacomb = t2_catacomb_bridge.CatacombBridgeTransport(
             lease,
             protocol_version=protocol_version,

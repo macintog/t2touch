@@ -59,6 +59,55 @@ class EnrollmentPersistenceBridgeTests(unittest.TestCase):
         )
         self.assertFalse(lease.invalidated)
 
+    def test_actual_save_transport_routes_presence_without_hiding_failed_reply(self):
+        proto = bridge.protocol
+        wire = proto.SERVICE_HEADER.pack(0, proto.SERVICE_STATUS, 1, 1)
+        wire += proto.STATUS_PAYLOAD_HEADER.pack(63, 0)
+        event = [9, proto.BRIDGE_SERVICE_STATUS, wire, None, None]
+        descriptor = catacomb_protocol.CatacombComponent.user(501).descriptor
+        for status in (0, 7):
+            with self.subTest(status=status):
+                lease = FakeLease()
+                lease.replies = iter([
+                    ([status, (32).to_bytes(4, "little")], [event]),
+                    ([0, b"LTFC" + b"u" * 28], []),
+                    ([0, b""], []),
+                ])
+                transport = bridge.EnrollmentPersistenceBridgeTransport(
+                    lease, protocol_version=2, connection_generation=GENERATION
+                )
+                if status:
+                    with self.assertRaises(bridge.t2_catacomb_bridge.CatacombBridgeError):
+                        transport.prepare(descriptor)
+                    with self.assertRaises(bridge.t2_catacomb_bridge.CatacombBridgeError):
+                        transport.prepare(descriptor)
+                    self.assertEqual(len(lease.calls), 1)
+                else:
+                    self.assertEqual(transport.prepare(descriptor), (0, 32))
+                    self.assertEqual(transport.complete(descriptor)[0], 0)
+                    self.assertEqual(transport.confirm(descriptor), 0)
+                    self.assertFalse(lease.invalidated)
+
+    def test_actual_prepare_accepts_phase_53_but_preserves_save_failure(self):
+        proto = bridge.protocol
+        wire = proto.SERVICE_HEADER.pack(0, proto.SERVICE_STATUS, 1, 1)
+        wire += proto.STATUS_PAYLOAD_HEADER.pack(53, 0)
+        event = [9, proto.BRIDGE_SERVICE_STATUS, wire, None, None]
+        descriptor = catacomb_protocol.CatacombComponent.user(501).descriptor
+        for status in (0, 7):
+            with self.subTest(status=status):
+                lease = FakeLease()
+                lease.replies = iter([([status, (32).to_bytes(4, "little")], [event])])
+                transport = bridge.EnrollmentPersistenceBridgeTransport(
+                    lease, protocol_version=2, connection_generation=GENERATION
+                )
+                if status:
+                    with self.assertRaises(bridge.t2_catacomb_bridge.CatacombBridgeError):
+                        transport.prepare(descriptor)
+                else:
+                    self.assertEqual(transport.prepare(descriptor), (0, 32))
+                self.assertEqual(len(lease.calls), 1)
+
     def test_post_capture_routes_presence_notifications(self):
         proto = bridge.protocol
         def callback(status, extra=b""):
@@ -81,7 +130,7 @@ class EnrollmentPersistenceBridgeTests(unittest.TestCase):
                     wrapped.biometric_command(1, version=2, value=0, data=b"", output_capacity=3)
             self.assertEqual(len(lease.calls), 1)
 
-    def test_status_53_at_confirm_preserves_the_correlated_reply(self):
+    def test_status_53_during_save_preserves_the_correlated_reply(self):
         proto = bridge.protocol
         confirm = catacomb_protocol.COMMAND_CONFIRM_SAVE_CATACOMB
         for command, version, detail, reply, accepted in (
@@ -89,7 +138,10 @@ class EnrollmentPersistenceBridgeTests(unittest.TestCase):
             (confirm, 1, b"", [7, b""], True),
             (confirm, 2, b"", [0, b""], False),
             (confirm, 1, b"x", [0, b""], False),
-            (catacomb_protocol.COMMAND_COMPLETE_SAVE_CATACOMB, 1, b"", [0, b""], False),
+            (catacomb_protocol.COMMAND_PREPARE_SAVE_CATACOMB, 1, b"", [0, b""], True),
+            (catacomb_protocol.COMMAND_COMPLETE_SAVE_CATACOMB, 1, b"", [0, b""], True),
+            (0x4A, 1, b"", [0, b""], True),
+            (0x3C, 1, b"", [0, b""], False),
         ):
             with self.subTest(command=command, version=version, detail=detail, reply=reply):
                 wire = proto.SERVICE_HEADER.pack(0, proto.SERVICE_STATUS, version, 1)
