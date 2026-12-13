@@ -119,6 +119,34 @@ class BioLockoutPublicationTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"untouched")
         self.assertFalse(any(p.name.startswith(".pending-") for p in self.root.iterdir()))
 
+    def test_generation_scan_sees_artifacts_published_while_waiting_for_lock(self):
+        # Model a directory stream whose upper bound is fixed at open time,
+        # even when the temporary filesystem does not exhibit that behavior.
+        real_listdir = os.listdir
+        real_flock = fcntl.flock
+        stale_fd = None
+
+        def publish_before_lock(directory, operation):
+            nonlocal stale_fd
+            stale_fd = directory
+            (self.root / "generation-00000000000000000004.hrlb").touch(mode=0o600)
+            return real_flock(directory, operation)
+
+        def bounded_listdir(directory):
+            self.assertIsNotNone(stale_fd)
+            if directory == stale_fd:
+                return []
+            self.assertTrue(os.path.samestat(os.fstat(directory), os.fstat(stale_fd)))
+            return real_listdir(directory)
+
+        with (
+            patch.object(store_module.fcntl, "flock", side_effect=publish_before_lock),
+            patch.object(store_module.os, "listdir", side_effect=bounded_listdir),
+        ):
+            committed = self.store.commit(self.payload(1))
+        self.assertEqual(committed.sequence, 5)
+        self.assertEqual(self.store.current(), committed)
+
     def test_concurrent_commit_cannot_select_the_same_generation(self):
         first_writing = threading.Event()
         release_first = threading.Event()
