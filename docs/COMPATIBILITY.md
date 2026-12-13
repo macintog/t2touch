@@ -11,6 +11,11 @@ This is deliberately not an exhaustive model catalog. Compatibility grows by
 recording protocol facts and verified exceptions, not by adding marketing
 model conditionals.
 
+The [MacBookAir8,2 contributor report](MACBOOKAIR8_2.md) documents
+working enrollment, standalone verification, GNOME unlock and graphical
+authorization on Ubuntu 24.04 LTS with bridgeOS `24P6005`. It lists the
+local changes required and the controls that remain untested.
+
 ## Compatibility tuple
 
 Every result should identify the smallest relevant tuple:
