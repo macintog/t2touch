@@ -34,7 +34,9 @@
 #include <linux/workqueue.h>
 #include <linux/err.h>
 #include <linux/bits.h>
+#include <linux/platform_device.h>
 #include <linux/unaligned.h>
+#include <linux/version.h>
 
 /* data port used by Apple SMC */
 #define APPLESMC_DATA_PORT	0
@@ -1113,7 +1115,7 @@ static void applesmc_free_resources(struct applesmc_device *smc);
 static int applesmc_create_modules(struct applesmc_device *smc);
 static void applesmc_destroy_modules(struct applesmc_device *smc);
 
-static int applesmc_add(struct acpi_device *dev)
+static int applesmc_add_device(struct acpi_device *adev, struct device *ldev)
 {
 	struct applesmc_device *smc;
 	int ret;
@@ -1121,11 +1123,11 @@ static int applesmc_add(struct acpi_device *dev)
 	smc = kzalloc(sizeof(struct applesmc_device), GFP_KERNEL);
 	if (!smc)
 		return -ENOMEM;
-	smc->dev = dev;
-	smc->ldev = &dev->dev;
+	smc->dev = adev;
+	smc->ldev = ldev;
 	mutex_init(&smc->reg.mutex);
 
-	dev_set_drvdata(&dev->dev, smc);
+	dev_set_drvdata(ldev, smc);
 
 	ret = applesmc_init_resources(smc);
 	if (ret)
@@ -1154,16 +1156,16 @@ out_reg:
 out_res:
 	applesmc_free_resources(smc);
 out_mem:
-	dev_set_drvdata(&dev->dev, NULL);
+	dev_set_drvdata(ldev, NULL);
 	mutex_destroy(&smc->reg.mutex);
 	kfree(smc);
 
 	return ret;
 }
 
-static void applesmc_remove(struct acpi_device *dev)
+static void applesmc_remove_device(struct device *ldev)
 {
-	struct applesmc_device *smc = dev_get_drvdata(&dev->dev);
+	struct applesmc_device *smc = dev_get_drvdata(ldev);
 
 	applesmc_destroy_modules(smc);
 	applesmc_destroy_smcreg(smc);
@@ -1171,9 +1173,34 @@ static void applesmc_remove(struct acpi_device *dev)
 
 	mutex_destroy(&smc->reg.mutex);
 	kfree(smc);
-
-	return;
 }
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+static int applesmc_probe(struct platform_device *pdev)
+{
+	struct acpi_device *adev = ACPI_COMPANION(&pdev->dev);
+
+	if (!adev)
+		return -ENODEV;
+
+	return applesmc_add_device(adev, &pdev->dev);
+}
+
+static void applesmc_remove(struct platform_device *pdev)
+{
+	applesmc_remove_device(&pdev->dev);
+}
+#else
+static int applesmc_add(struct acpi_device *dev)
+{
+	return applesmc_add_device(dev, &dev->dev);
+}
+
+static void applesmc_remove(struct acpi_device *dev)
+{
+	applesmc_remove_device(&dev->dev);
+}
+#endif
 
 static acpi_status applesmc_walk_resources(struct acpi_resource *res,
 	void *data)
@@ -1314,6 +1341,19 @@ static const struct dev_pm_ops applesmc_pm_ops = {
 	.restore = applesmc_pm_restore,
 };
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+MODULE_DEVICE_TABLE(acpi, applesmc_ids);
+
+static struct platform_driver applesmc_driver = {
+	.probe = applesmc_probe,
+	.remove = applesmc_remove,
+	.driver = {
+		.name = "applesmc",
+		.acpi_match_table = applesmc_ids,
+		.pm = &applesmc_pm_ops,
+	},
+};
+#else
 static struct acpi_driver applesmc_driver = {
 	.name = "applesmc",
 	.class = "applesmc",
@@ -1326,6 +1366,7 @@ static struct acpi_driver applesmc_driver = {
 		.pm = &applesmc_pm_ops
 	},
 };
+#endif
 
 /*
  * applesmc_calibrate - Set our "resting" values.  Callers must
@@ -1874,7 +1915,7 @@ static void applesmc_destroy_nodes(struct applesmc_device *smc,
 
 	for (grp = groups; grp->nodes; grp++) {
 		for (node = grp->nodes; node->sda.dev_attr.attr.name; node++)
-			sysfs_remove_file(&smc->dev->dev.kobj,
+			sysfs_remove_file(&smc->ldev->kobj,
 					  &node->sda.dev_attr.attr);
 		kfree(grp->nodes);
 		grp->nodes = NULL;
@@ -1909,7 +1950,7 @@ static int applesmc_create_nodes(struct applesmc_device *smc,
 			sysfs_attr_init(attr);
 			attr->name = node->name;
 			attr->mode = 0444 | (grp->store ? 0200 : 0);
-			ret = sysfs_create_file(&smc->dev->dev.kobj, attr);
+			ret = sysfs_create_file(&smc->ldev->kobj, attr);
 			if (ret) {
 				attr->name = NULL;
 				goto out;
@@ -1946,7 +1987,7 @@ static int applesmc_create_accelerometer(struct applesmc_device *smc)
 	/* initialize the input device */
 	smc->idev->name = "applesmc";
 	smc->idev->id.bustype = BUS_HOST;
-	smc->idev->dev.parent = &smc->dev->dev;
+	smc->idev->dev.parent = smc->ldev;
 	input_set_abs_params(smc->idev, ABS_X,
 			-256, 256, APPLESMC_INPUT_FUZZ, APPLESMC_INPUT_FLAT);
 	input_set_abs_params(smc->idev, ABS_Y,
@@ -2012,7 +2053,7 @@ static int applesmc_create_key_backlight(struct applesmc_device *smc)
 	smc->backlight_dev.name = "smc::kbd_backlight";
 	smc->backlight_dev.default_trigger = "nand-disk";
 	smc->backlight_dev.brightness_set = applesmc_brightness_set;
-	ret = led_classdev_register(&smc->dev->dev, &smc->backlight_dev);
+	ret = led_classdev_register(smc->ldev, &smc->backlight_dev);
 	if (ret)
 		destroy_workqueue(smc->backlight_wq);
 
@@ -2104,7 +2145,7 @@ static int applesmc_create_modules(struct applesmc_device *smc)
 	if (ret)
 		goto out_light_sysfs;
 
-	smc->hwmon_dev = hwmon_device_register(&smc->dev->dev);
+	smc->hwmon_dev = hwmon_device_register(smc->ldev);
 	if (IS_ERR(smc->hwmon_dev)) {
 		ret = PTR_ERR(smc->hwmon_dev);
 		goto out_light_ledclass;
@@ -2152,7 +2193,11 @@ static int __init applesmc_init(void)
 		goto out;
 	}
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+	ret = platform_driver_register(&applesmc_driver);
+#else
 	ret = acpi_bus_register_driver(&applesmc_driver);
+#endif
 	if (ret)
 		goto out;
 
@@ -2165,7 +2210,11 @@ out:
 
 static void __exit applesmc_exit(void)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+	platform_driver_unregister(&applesmc_driver);
+#else
 	acpi_bus_unregister_driver(&applesmc_driver);
+#endif
 }
 
 module_init(applesmc_init);

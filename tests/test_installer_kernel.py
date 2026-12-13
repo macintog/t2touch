@@ -43,6 +43,7 @@ rebuild_boot_images
             ["bash", "-c", '''
 set -euo pipefail
 source "$1"
+macsmc_active() { return 1; }
 applesmc_boot_result() { printf '%s\n' "$RESULT"; }
 modinfo() { [[ $DISK == yes ]] && printf 't2_sep_boot_state: publisher\n'; }
 stage_applesmc_prerequisite() { echo staged; [[ $FAIL_STAGE == no ]]; }
@@ -529,6 +530,7 @@ systemctl() {
   return 3
 }
 require_t2_hardware() { :; }
+macsmc_active() { return 1; }
 applesmc_boot_result() { echo response-received:3; }
 ensure_applesmc_on_disk() { :; }
 capture_prior_install_state() { :; }
@@ -593,3 +595,170 @@ python3() { [[ $completed == yes ]]; }
             result = self._run_t2_hardware_gate(root)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), "accepted")
+
+    def test_macsmc_active_requires_bound_app0001_device(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def active():
+                return subprocess.run(
+                    ["bash", "-c", 'source "$1"; macsmc_active "$2"',
+                     "fixture", str(HELPER), directory],
+                    capture_output=True, text=True, check=False,
+                ).returncode == 0
+            self.assertFalse(active())
+            (root / "bus/platform/drivers/macsmc-acpi").mkdir(parents=True)
+            self.assertFalse(active())
+            (root / "bus/platform/drivers/macsmc-acpi/APP0001:00").mkdir()
+            self.assertTrue(active())
+
+    def test_boot_result_supports_macsmc_and_platform_applesmc_and_rejects_ambiguous(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def read():
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; applesmc_boot_result "$2"',
+                     "fixture", str(HELPER), directory],
+                    capture_output=True, text=True, check=True,
+                )
+                return result.stdout.strip()
+            self.assertEqual(read(), "absent")
+
+            macsmc_result = root / "module/t2_sep_boot_state/parameters/result"
+            macsmc_result.parent.mkdir(parents=True)
+            macsmc_result.write_text("response-received:1\n")
+            self.assertEqual(read(), "response-received:1")
+
+            platform_app = root / "bus/platform/devices/APP0001:00/t2_sep_boot_state"
+            platform_app.parent.mkdir(parents=True)
+            platform_app.write_text("response-received:1\n")
+            self.assertEqual(read(), "ambiguous")
+
+            macsmc_result.unlink()
+            self.assertEqual(read(), "response-received:1")
+
+    def test_macsmc_fresh_absent_publishes_immediately_without_reboot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "result"
+            state.write_text("absent\n")
+            result = subprocess.run(
+                ["bash", "-c", r'''
+set -euo pipefail
+source "$1"
+state=$2
+T2TOUCH_SYS_MODULE_ROOT=$3/sys/module
+macsmc_active() { return 0; }
+applesmc_boot_result() { cat "$state"; }
+ensure_applesmc_on_disk() { echo ensured; }
+write_macsmc_boot_options() { echo options; }
+modprobe() {
+  [[ $1 == t2_sep_boot_state ]] || return 99
+  echo modprobe
+  printf 'response-received:1\n' >"$state"
+}
+check_applesmc_prerequisite 0
+echo product-ready
+''', "fixture", str(HELPER), str(state), directory],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.stdout.splitlines(),
+                ["ensured", "options", "modprobe", "ensured", "product-ready"],
+            )
+
+    def test_macsmc_fresh_publish_failure_or_reboot_reply_fails_closed(self):
+        for outcome, expected_rc in (
+            ("response-received:3", 3),
+            ("commit-uncertain", 2),
+            ("rejected", 2),
+            ("failed", 2),
+            ("ready", 2),
+        ):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory) / "result"
+                state.write_text("absent\n")
+                result = subprocess.run(
+                    ["bash", "-c", r'''
+set -euo pipefail
+source "$1"
+state=$2
+outcome=$3
+T2TOUCH_SYS_MODULE_ROOT=$4/sys/module
+macsmc_active() { return 0; }
+applesmc_boot_result() { cat "$state"; }
+ensure_applesmc_on_disk() { echo ensured; }
+write_macsmc_boot_options() { echo options; }
+modprobe() { printf '%s\n' "$outcome" >"$state"; }
+check_applesmc_prerequisite 0 || exit $?
+echo product-ready
+''', "fixture", str(HELPER), str(state), outcome, directory],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, expected_rc, result.stderr)
+                self.assertNotIn("product-ready", result.stdout)
+
+    def test_macsmc_with_resident_transport_stages_for_next_boot_instead_of_modprobing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "sys/module/t2_sep_transport").mkdir(parents=True)
+            result = subprocess.run(
+                ["bash", "-c", r'''
+set -euo pipefail
+source "$1"
+T2TOUCH_SYS_MODULE_ROOT=$2/sys/module
+macsmc_active() { return 0; }
+applesmc_boot_result() { echo absent; }
+ensure_applesmc_on_disk() { echo ensured; }
+enable_applesmc_next_boot() { echo next-boot; }
+modprobe() { echo unexpected-modprobe; return 99; }
+check_applesmc_prerequisite 0 || exit $?
+echo product-ready
+''', "fixture", str(HELPER), directory],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertNotIn("unexpected-modprobe", result.stdout)
+            self.assertIn("ensured\nnext-boot\n", result.stdout)
+            self.assertIn("NEXT STEP", result.stdout)
+
+    def test_ensure_applesmc_on_disk_stages_or_retires_on_macsmc(self):
+        for disk_present, expected in ((False, ["staged"]), (True, ["retired"])):
+            with self.subTest(disk_present=disk_present):
+                result = subprocess.run(
+                    ["bash", "-c", r'''
+set -euo pipefail
+source "$1"
+source_dir=''
+macsmc_active() { return 0; }
+modinfo() {
+  if [[ $DISK == yes ]]; then
+    printf 'publish: ...\nresult: ...\n'
+  fi
+}
+stage_macsmc_boot_state_prerequisite() { echo staged; }
+retire_applesmc_dkms_on_macsmc() { echo retired; }
+ensure_applesmc_on_disk
+''', "fixture", str(HELPER)],
+                    env={**os.environ, "DISK": "yes" if disk_present else "no"},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_enable_next_boot_dispatches_by_smc_driver(self):
+        for is_macsmc, expected in ((True, "macsmc-options"), (False, "applesmc-options")):
+            with self.subTest(is_macsmc=is_macsmc):
+                result = subprocess.run(
+                    ["bash", "-c", r'''
+set -euo pipefail
+source "$1"
+macsmc_active() { [[ $IS_MACSMC == yes ]]; }
+write_macsmc_boot_options() { echo macsmc-options; }
+write_applesmc_boot_options() { echo applesmc-options; }
+rebuild_boot_images() { echo rebuilt; }
+enable_applesmc_next_boot
+''', "fixture", str(HELPER)],
+                    env={**os.environ, "IS_MACSMC": "yes" if is_macsmc else "no"},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [expected, "rebuilt"])
