@@ -203,8 +203,18 @@ class BioLockoutStore:
             # Keep sequence selection and both publications one transaction.
             # Lock the already validated directory, not a new state file.
             fcntl.flock(directory, fcntl.LOCK_EX)
+            # Btrfs can bound readdir by the last index at open time. Another
+            # writer may have published while we waited for the lock. Open a
+            # fresh stream on the same validated directory after acquiring it.
+            scan = os.open(
+                ".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=directory
+            )
+            try:
+                names = os.listdir(scan)
+            finally:
+                os.close(scan)
             highest_artifact = 0
-            for name in os.listdir(directory):
+            for name in names:
                 match = GENERATION_RE.fullmatch(name)
                 if match is not None:
                     highest_artifact = max(highest_artifact, int(match.group(1)))
