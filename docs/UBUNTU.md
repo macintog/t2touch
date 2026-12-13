@@ -5,6 +5,15 @@ x86-64, with a T2 Linux kernel. Fresh installation and removal
 remain unqualified. The usual [macOS safety guard](../README.md)
 and all existing transport and native-identity gates apply.
 
+## Tested hardware
+
+The [MacBookAir8,2 hardware report](https://github.com/macintog/t2touch/pull/44)
+records successful enrollment, standalone verification, GNOME screen unlock
+and graphical `pkexec` authorization on a 2019 Intel MacBook Air running
+Ubuntu 24.04.5 LTS and bridgeOS `24P6005`. The test used a combined local
+port, a separately patched T2 kernel and local desktop configuration.
+Fresh installation and removal with this adapter still need testing.
+
 ## Prerequisites
 
 Use the distribution packages for `python3`, `python3-venv`,
