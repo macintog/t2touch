@@ -7,6 +7,7 @@ a BridgeXPC application message (frame type 2).
 """
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
 import json
@@ -246,12 +247,36 @@ MATCH_STATUS_FEEDBACK = {
 MATCH_TERMINAL_STATUS_REASONS = {66: 2, 67: 3, 68: 4}
 
 
+def commit_lockout(store, payload: bytes) -> int:
+    """Write only the immutable export. The caller retains the Bridge socket."""
+    with t2_performance.phase("bridge_match", "biolockout_commit"):
+        sequence = store.commit(payload).sequence
+        if type(sequence) is not int or sequence <= 0:
+            raise RuntimeError("invalid bio-lockout commit sequence")
+        return sequence
+
+
+def can_overlap_commit(summary, args) -> bool:
+    """Only a terminal native positive can go straight to cancellation."""
+    return (
+        args.native_authority_linux_uid is not None
+        and args.resolve_any_finger_name
+        and args.stop_on_match_result
+        and args.native_addition_journal is None
+        and not args.save_biolockout_after_match_output
+        and summary.get("host_accepted_result") is True
+        and summary.get("matched") is True
+        and match_observation_should_stop(summary, args)
+    )
+
+
 def drain_post_cancel_service_events(
     sock: socket.socket,
     events: list[object],
     *,
     idle_seconds: float = 0.5,
     maximum_events: int = 256,
+    pending_commit: Future | None = None,
 ) -> int:
     """Own and acknowledge callbacks that race a successful cancel reply."""
     if not 0 < idle_seconds <= 2 or not 1 <= maximum_events <= 1024:
@@ -264,6 +289,11 @@ def drain_post_cancel_service_events(
             try:
                 envelope = receive_envelope(sock)
             except TimeoutError:
+                # A slow durable write must not stall acknowledgement of late
+                # callbacks. The owner joins the writer and checks its result
+                # even if cancellation or the drain fails.
+                if pending_commit is not None and not pending_commit.done():
+                    continue
                 return drained
             if (
                 envelope[0] != 1
@@ -3294,8 +3324,23 @@ def main() -> None:
                 terminal_operation_status = None
                 persistence_failure = None
                 post_match_biolockout_generations = []
+                pending_commit = None
                 touch_timing: dict[str, float] = {}
-                def persist_match_result(event_summary: dict) -> None:
+
+                def record_generation(save_summary, sequence):
+                    if sequence is not None:
+                        save_summary["linux_store_generation"] = sequence
+                        save_summary["linux_store_committed"] = True
+                    post_match_biolockout_generations.append(save_summary)
+                    result["post_match_biolockout_generations"] = (
+                        post_match_biolockout_generations
+                    )
+                    result["post_match_save_biolockout"] = save_summary
+                    if len(post_match_biolockout_generations) == 1:
+                        operations.append("save post-result encrypted bio-lockout record")
+
+                def persist_match_result(event_summary: dict, *, final_read=False) -> None:
+                    nonlocal pending_commit
                     if (
                         event_summary.get("event_kind") != "match_result"
                         or event_summary.get("host_accepted_result") is not True
@@ -3319,20 +3364,20 @@ def main() -> None:
                         write_private_bytes(destination, save_output)
                         save_summary["private_output_written"] = True
                         save_summary["private_output_path"] = destination
+                    sequence = None
                     if biolockout_store is not None:
-                        with t2_performance.phase("bridge_match", "biolockout_commit"):
-                            committed = biolockout_store.commit(save_output)
-                        save_summary["linux_store_generation"] = committed.sequence
-                        save_summary["linux_store_committed"] = True
-                    post_match_biolockout_generations.append(save_summary)
-                    result["post_match_biolockout_generations"] = (
-                        post_match_biolockout_generations
-                    )
-                    result["post_match_save_biolockout"] = save_summary
-                    if generation == 1:
-                        operations.append(
-                            "save post-result encrypted bio-lockout record"
-                        )
+                        if final_read and can_overlap_commit(event_summary, args):
+                            # The next operation is cancel. Initial, retry and
+                            # late results always publish in sequence on this thread.
+                            pool = resources.enter_context(
+                                ThreadPoolExecutor(max_workers=1)
+                            )
+                            pending_commit = pool.submit(
+                                commit_lockout, biolockout_store, save_output
+                            ), save_summary
+                            return
+                        sequence = commit_lockout(biolockout_store, save_output)
+                    record_generation(save_summary, sequence)
 
                 if args.live_match_feedback:
                     emit_live_match_feedback(
@@ -3426,7 +3471,10 @@ def main() -> None:
                                 event_summary, args.live_match_feedback_format
                             )
                         try:
-                            persist_match_result(event_summary)
+                            persist_match_result(
+                                event_summary,
+                                final_read=not termination_requested and deferred_failure is None,
+                            )
                         except Exception as error:
                             persistence_failure = error
                             break
@@ -3468,7 +3516,10 @@ def main() -> None:
                     if result["match_cleanup_valid"]:
                         drain_started = time.monotonic()
                         try:
-                            drained = drain_post_cancel_service_events(sock, events)
+                            drained = drain_post_cancel_service_events(
+                                sock, events,
+                                pending_commit=pending_commit[0] if pending_commit else None,
+                            )
                         except Exception as error:
                             result["match_cleanup_valid"] = False
                             if deferred_failure is None:
@@ -3482,6 +3533,13 @@ def main() -> None:
                             )
                             result["post_cancel_events_drained"] = drained
                             result["post_cancel_callback_quiescent"] = True
+                if pending_commit is not None:
+                    writer, summary = pending_commit
+                    try:
+                        record_generation(summary, writer.result())
+                    except Exception as error:
+                        persistence_failure = error
+                    pending_commit = None
                 if not result["match_cleanup_valid"]:
                     if deferred_failure is None:
                         deferred_failure = "sensor match cancellation failed"
