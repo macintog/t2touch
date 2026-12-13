@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -167,10 +167,11 @@ class EnrollmentCommandTests(unittest.TestCase):
                     run_post_reboot_verification=mock.DEFAULT,
                     run_local_transaction_recovery=mock.DEFAULT,
                 ) as recovery_modes,
-                mock.patch.object(MODULE, "notify_user") as notify,
-                redirect_stdout(output),
-                redirect_stderr(io.StringIO()),
+                ExitStack() as stack,
             ):
+                notify = stack.enter_context(mock.patch.object(MODULE, "notify_user"))
+                stack.enter_context(redirect_stdout(output))
+                stack.enter_context(redirect_stderr(io.StringIO()))
                 guards["sleep_inhibitor"].side_effect = inhibit_sleep
                 guards[
                     "_sleep_inhibitor_is_registered"
