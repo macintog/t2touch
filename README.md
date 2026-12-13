@@ -203,11 +203,15 @@ fprintd starts.
 
 - An Intel Mac with an Apple T2 chip
 - Linux 6.12 or newer headers for the DKMS transport (`<linux/hex.h>`, `<linux/unaligned.h>`, and `pcim_iomap_region()`)
-- Omarchy with the T2 Linux kernel and matching headers. The installer supplies a DKMS build of the
-  typed `applesmc` SEP boot-state publisher from
+- Omarchy with the T2 Linux kernel and matching headers. On kernels using
+  `macsmc-acpi` (such as `linux-t2` 7.3+), the installer builds and stages the
+  included `t2-sep-boot-state` DKMS module (`packaging/t2-sep-boot-state/`),
+  which publishes the same one-shot SEP boot-state transaction through
+  `macsmc-core`'s exported `apple_smc_*` API and retires any obsolete
+  `applesmc-t2touch` DKMS entry. On `applesmc` kernels that lack the built-in
+  publisher, the installer supplies a DKMS build of the typed `applesmc` SEP
+  boot-state publisher from
   [`linux_native/patches/applesmc-t2-sep-boot-state.patch`](linux_native/patches/applesmc-t2-sep-boot-state.patch).
-  It is used only when the running kernel does not already provide that
-  capability.
 - An active local desktop session for the account that will use Touch ID
 - Secure Boot configuration that permits the locally built DKMS module
 

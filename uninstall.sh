@@ -67,6 +67,16 @@ if [[ -d $applesmc_dkms_state ]]; then
   dkms remove -m applesmc-t2touch -v 0.1.0 --all
 fi
 rm -rf -- "$applesmc_dkms_source"
+macsmc_boot_state_dkms_source=/usr/src/t2-sep-boot-state-0.1.0
+macsmc_boot_state_dkms_state=/var/lib/dkms/t2-sep-boot-state/0.1.0
+if [[ -d $macsmc_boot_state_dkms_state ]]; then
+  command -v dkms >/dev/null 2>&1 || {
+    echo "DKMS is required to unregister the installed t2-sep-boot-state prerequisite." >&2
+    exit 1
+  }
+  dkms remove -m t2-sep-boot-state -v 0.1.0 --all
+fi
+rm -rf -- "$macsmc_boot_state_dkms_source"
 # Apply the same ownership-checked retirement as upgrades. Unknown old copies
 # remain visible in the report; do not delete them in the generic loop below.
 python3 "$source_dir/tools/retire-path-tools.py" --apply

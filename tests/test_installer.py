@@ -551,5 +551,30 @@ printf 'prior_recovery_hold=%s\n' "$prior_recovery_hold"
         self.assertIn("d /var/lib/t2-touchid/activation 0700 root root -", conf)
         self.assertNotIn("7d", conf)
 
+    def test_macsmc_boot_state_dkms_is_packaged_and_uninstalled(self):
+        uninstaller = (ROOT / "uninstall.sh").read_text(encoding="utf-8")
+        installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+        macsmc_dkms = (
+            ROOT / "packaging/t2-sep-boot-state/dkms.conf"
+        ).read_text(encoding="utf-8")
+        applesmc_dkms = (
+            ROOT / "packaging/applesmc-t2touch/dkms.conf"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("if macsmc_active; then", installer)
+        self.assertIn("softdep t2_sep_transport pre: t2_sep_boot_state", installer)
+        self.assertIn("dkms remove -m t2-sep-boot-state -v 0.1.0 --all", uninstaller)
+        self.assertIn(
+            'BUILD_EXCLUSIVE_CONFIG="CONFIG_MFD_MACSMC_CORE CONFIG_MACSMC_ACPI"',
+            macsmc_dkms,
+        )
+        self.assertNotIn("CLEAN=", macsmc_dkms)
+        self.assertIn(
+            'BUILD_EXCLUSIVE_CONFIG="CONFIG_SENSORS_APPLESMC !CONFIG_MACSMC_ACPI"',
+            applesmc_dkms,
+        )
+        self.assertNotIn("CLEAN=", applesmc_dkms)
+
+
 if __name__ == "__main__":
     unittest.main()

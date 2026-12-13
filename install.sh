@@ -596,11 +596,20 @@ if [[ $identity_replacement == 1 ]]; then
 fi
 printf '%s\n' "$module_options" >/etc/modprobe.d/t2-sep-transport.conf
 chmod 0644 /etc/modprobe.d/t2-sep-transport.conf
-{
-  printf 'options applesmc t2_sep_boot_state=1 t2_sep_epoch_major=%s t2_sep_epoch_minor=%s\n' \
-    "$sep_epoch_major" "$sep_epoch_minor"
-  printf 'softdep t2_sep_transport pre: applesmc\n'
-} >/etc/modprobe.d/t2-sep-boot-state.conf
+# shellcheck disable=SC2119 # The optional root argument is for tests.
+if macsmc_active; then
+  {
+    printf 'options t2_sep_boot_state publish=1 epoch_major=%s epoch_minor=%s\n' \
+      "$sep_epoch_major" "$sep_epoch_minor"
+    printf 'softdep t2_sep_transport pre: t2_sep_boot_state\n'
+  } >/etc/modprobe.d/t2-sep-boot-state.conf
+else
+  {
+    printf 'options applesmc t2_sep_boot_state=1 t2_sep_epoch_major=%s t2_sep_epoch_minor=%s\n' \
+      "$sep_epoch_major" "$sep_epoch_minor"
+    printf 'softdep t2_sep_transport pre: applesmc\n'
+  } >/etc/modprobe.d/t2-sep-boot-state.conf
+fi
 chmod 0644 /etc/modprobe.d/t2-sep-boot-state.conf
 
 install -d -o "$target_user" -g "$target_gid" -m 0755 "$target_home/.config/systemd/user"

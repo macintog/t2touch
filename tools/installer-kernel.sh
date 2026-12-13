@@ -130,6 +130,111 @@ stage_applesmc_prerequisite() {
   rebuild_boot_images || return 1
 }
 
+# shellcheck disable=SC2120 # The optional root argument is for tests.
+macsmc_active() {
+  local sys_root=${1:-/sys} path
+  for path in "$sys_root"/bus/platform/drivers/macsmc-acpi/APP0001:*; do
+    [[ -e $path ]] && return 0
+  done
+  return 1
+}
+
+retire_applesmc_dkms_on_macsmc() {
+  local applesmc_dkms_source=/usr/src/applesmc-t2touch-0.1.0
+  local applesmc_dkms_state=/var/lib/dkms/applesmc-t2touch/0.1.0
+  if [[ -d $applesmc_dkms_state ]]; then
+    command -v dkms >/dev/null 2>&1 || {
+      echo "DKMS is required to retire the obsolete applesmc-t2touch module on macsmc." >&2
+      return 1
+    }
+    dkms remove -m applesmc-t2touch -v 0.1.0 --all || return 1
+  fi
+  rm -rf -- "$applesmc_dkms_source" || return 1
+}
+
+write_macsmc_boot_options() {
+  local epoch_major=${1:-1} epoch_minor=${2:-0}
+  {
+    printf 'options t2_sep_boot_state publish=1 epoch_major=%s epoch_minor=%s\n' \
+      "$epoch_major" "$epoch_minor"
+    printf 'softdep t2_sep_transport pre: t2_sep_boot_state\n'
+  } >/etc/modprobe.d/t2-sep-boot-state.conf || return 1
+  chmod 0644 /etc/modprobe.d/t2-sep-boot-state.conf || return 1
+}
+
+stage_macsmc_boot_state_prerequisite() {
+  local package_name=t2-sep-boot-state
+  local package_version=0.1.0
+  local running_kernel dkms_source dkms_stamp source_hash
+  local disk_module dkms_state params
+
+  for command in dkms depmod modinfo; do
+    command -v "$command" >/dev/null 2>&1 || {
+      echo "Cannot stage the T2 boot prerequisite: $command is unavailable." >&2
+      return 1
+    }
+  done
+  running_kernel=$(uname -r)
+  if [[ ! -d /usr/lib/modules/$running_kernel/build ]]; then
+    echo "Cannot stage the T2 boot prerequisite: headers for $running_kernel are unavailable." >&2
+    return 1
+  fi
+  for file in t2_sep_boot_state.c Makefile dkms.conf; do
+    if [[ ! -f $source_dir/packaging/t2-sep-boot-state/$file ]]; then
+      echo "Cannot stage the T2 boot prerequisite: packaged $file is missing." >&2
+      return 1
+    fi
+  done
+
+  dkms_source=/usr/src/$package_name-$package_version
+  dkms_stamp=$dkms_source/.source.sha256
+  source_hash=$(
+    sha256sum "$source_dir/packaging/t2-sep-boot-state/"{t2_sep_boot_state.c,Makefile,dkms.conf} |
+      awk '{print $1}' | sha256sum | awk '{print $1}'
+  ) || return 1
+  install -d -o root -g root -m 0755 "$dkms_source" || return 1
+  install -o root -g root -m 0644 \
+    "$source_dir/packaging/t2-sep-boot-state/"{t2_sep_boot_state.c,Makefile,dkms.conf} \
+    "$dkms_source/" || return 1
+  dkms_state=$(dkms status -m "$package_name" -v "$package_version") || return 1
+  if [[ -z $dkms_state ]]; then
+    dkms add -m "$package_name" -v "$package_version" || {
+      echo "t2-sep-boot-state DKMS add failed." >&2
+      echo "Remedy: install dkms and matching kernel headers, then rerun ./install-omarchy.sh." >&2
+      return 1
+    }
+  fi
+  dkms build --force -m "$package_name" -v "$package_version" \
+    -k "$running_kernel" || {
+    echo "t2-sep-boot-state DKMS build failed for $running_kernel." >&2
+    echo "Remedy: install matching kernel headers, then rerun ./install-omarchy.sh." >&2
+    return 1
+  }
+  dkms install --force -m "$package_name" -v "$package_version" \
+    -k "$running_kernel" || {
+    echo "t2-sep-boot-state DKMS install failed for $running_kernel." >&2
+    echo "Remedy: install matching kernel headers, then rerun ./install-omarchy.sh." >&2
+    return 1
+  }
+  printf '%s\n' "$source_hash" >"$dkms_stamp" || return 1
+  chmod 0644 "$dkms_stamp" || return 1
+  retire_applesmc_dkms_on_macsmc || return 1
+  write_macsmc_boot_options || return 1
+  depmod -a "$running_kernel" || return 1
+  disk_module=$(modinfo -k "$running_kernel" -n t2_sep_boot_state 2>/dev/null || true)
+  params=$(modinfo -k "$running_kernel" -p t2_sep_boot_state 2>/dev/null || true)
+  if [[ $disk_module != /lib/modules/$running_kernel/updates/dkms/t2_sep_boot_state.ko* &&
+        $disk_module != /usr/lib/modules/$running_kernel/updates/dkms/t2_sep_boot_state.ko* ]] ||
+    ! grep -q '^publish:' <<<"$params" ||
+    ! grep -q '^result:' <<<"$params"; then
+    echo "The staged t2_sep_boot_state module did not become the selected on-disk module." >&2
+    return 1
+  fi
+  if command -v limine-mkinitcpio >/dev/null 2>&1 || command -v mkinitcpio >/dev/null 2>&1; then
+    rebuild_boot_images || return 1
+  fi
+}
+
 write_applesmc_boot_options() {
   cat >/etc/modprobe.d/t2-sep-boot-state.conf <<'EOF' || return 1
 options applesmc t2_sep_boot_state=1 t2_sep_epoch_major=1 t2_sep_epoch_minor=0
@@ -139,18 +244,26 @@ EOF
 }
 
 enable_applesmc_next_boot() {
-  write_applesmc_boot_options || return 1
+  # shellcheck disable=SC2119 # The optional root argument is for tests.
+  if macsmc_active; then
+    write_macsmc_boot_options || return 1
+  else
+    write_applesmc_boot_options || return 1
+  fi
   rebuild_boot_images || return 1
 }
 
 # Read the result attribute, never the module's enable flag. APP0001 is
-# the ACPI SMC identity; older driver layouts expose a platform device.
+# the ACPI SMC identity; older applesmc layouts expose a platform device,
+# Linux 7.3+ applesmc uses platform APP0001:*, and macsmc uses t2_sep_boot_state.
 # shellcheck disable=SC2120 # The optional root argument is for tests.
 applesmc_boot_result() {
   local sys_root=${1:-/sys} path
   local -a results=()
   for path in "$sys_root"/bus/acpi/devices/APP0001:*/t2_sep_boot_state \
-    "$sys_root"/bus/platform/devices/applesmc*/t2_sep_boot_state; do
+    "$sys_root"/bus/platform/devices/APP0001:*/t2_sep_boot_state \
+    "$sys_root"/bus/platform/devices/applesmc*/t2_sep_boot_state \
+    "$sys_root"/module/t2_sep_boot_state/parameters/result; do
     [[ -e $path ]] || continue
     [[ -r $path ]] || { printf '%s\n' unavailable; return; }
     local value
@@ -167,6 +280,32 @@ applesmc_boot_result() {
 }
 
 ensure_applesmc_on_disk() {
+  # shellcheck disable=SC2119 # The optional root argument is for tests.
+  if macsmc_active; then
+    local running_kernel dkms_stamp source_hash installed_hash params
+    running_kernel=$(uname -r)
+    dkms_stamp=/usr/src/t2-sep-boot-state-0.1.0/.source.sha256
+    source_hash=''
+    if [[ -n ${source_dir:-} &&
+          -f $source_dir/packaging/t2-sep-boot-state/t2_sep_boot_state.c &&
+          -f $source_dir/packaging/t2-sep-boot-state/Makefile &&
+          -f $source_dir/packaging/t2-sep-boot-state/dkms.conf ]]; then
+      source_hash=$(
+        sha256sum "$source_dir/packaging/t2-sep-boot-state/"{t2_sep_boot_state.c,Makefile,dkms.conf} |
+          awk '{print $1}' | sha256sum | awk '{print $1}'
+      ) || return 2
+    fi
+    installed_hash=$(sed -n '1p' "$dkms_stamp" 2>/dev/null || true)
+    params=$(modinfo -k "$running_kernel" -p t2_sep_boot_state 2>/dev/null || true)
+    if ! grep -q '^publish:' <<<"$params" ||
+       ! grep -q '^result:' <<<"$params" ||
+       [[ -n $source_hash && $installed_hash != "$source_hash" ]]; then
+      stage_macsmc_boot_state_prerequisite || return 2
+    else
+      retire_applesmc_dkms_on_macsmc || return 2
+    fi
+    return 0
+  fi
   # A resident replacement can outlive DKMS removal. Restore the next-boot
   # module even if this session already published boot state successfully.
   if ! modinfo -k "$(uname -r)" -p applesmc 2>/dev/null |
@@ -177,12 +316,25 @@ ensure_applesmc_on_disk() {
 
 check_applesmc_prerequisite() {
   local allow_active_upgrade=${1:-0} result
+  local sys_module_root=${T2TOUCH_SYS_MODULE_ROOT:-/sys/module}
   if [[ $allow_active_upgrade != 0 && $allow_active_upgrade != 1 ]]; then
     echo "Internal error: active-upgrade allowance must be 0 or 1." >&2
     return 2
   fi
   # shellcheck disable=SC2119 # The optional root argument is for tests.
   result=$(applesmc_boot_result) || return 2
+  # On macsmc kernels, if neither the boot-state publisher nor the SEP
+  # transport has loaded yet in this boot, publish immediately without
+  # requiring an extra intermediate reboot.
+  # shellcheck disable=SC2119 # The optional root argument is for tests.
+  if [[ $result == absent ]] && macsmc_active &&
+     [[ ! -d $sys_module_root/t2_sep_transport ]]; then
+    ensure_applesmc_on_disk || return 2
+    write_macsmc_boot_options || return 2
+    modprobe t2_sep_boot_state || return 2
+    # shellcheck disable=SC2119 # The optional root argument is for tests.
+    result=$(applesmc_boot_result) || return 2
+  fi
   case "$result" in
     response-received:1)
       # Reference T2 policy response. Versioned-app readiness is still proved
@@ -199,7 +351,7 @@ check_applesmc_prerequisite() {
         echo "The T2 boot-policy reply is response-received:3; continuing a verified in-place upgrade." >&2
         return 0
       fi
-      echo "The applesmc publisher loaded; T2 boot policy requests a system reboot (response-received:3)." >&2
+      echo "The SMC boot-state publisher loaded; T2 boot policy requests a system reboot (response-received:3)." >&2
       echo "An ordinary Linux reboot or poweroff may leave the T2 boot session unchanged." >&2
       echo "Fresh setup remains blocked; preserve diagnostics rather than repeatedly rebooting." >&2
       emit_next_step "A reboot is required before fresh setup can continue. Preserve diagnostics; do not retry the boot-policy transaction in this session."
@@ -213,7 +365,7 @@ check_applesmc_prerequisite() {
       return 3
       ;;
     *)
-      printf 'The applesmc boot-state result is %q; installation stopped before product setup.\n' "$result" >&2
+      printf 'The SMC boot-state result is %q; installation stopped before product setup.\n' "$result" >&2
       echo "Preserve diagnostics; do not retry the boot-policy transaction in this session." >&2
       return 2
       ;;
