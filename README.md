@@ -346,6 +346,12 @@ firmware-specific results and their limits.
 The [MacBookAir9,1 report](docs/MACBOOKAIR9_1.md) records a Linux-only
 version 4 setup on bridgeOS 23P2048 and user-reported enrollment, verification,
 and sudo authentication, with remaining controls explicitly unverified.
+
+The [MacBookAir8,2 report](docs/MACBOOKAIR8_2.md) records fingerprint
+enrollment, standalone verification, GNOME unlock and graphical `pkexec`
+approval on **Ubuntu 24.04 LTS** with bridgeOS `24P6005`. This setup used
+an experimental Ubuntu port and a separately patched kernel.
+
 Graphical authentication may require another touch after the reader becomes
 ready. Keep password fallback available; results on the reference laptop do
 not establish the same behavior on every hardware or desktop combination.
