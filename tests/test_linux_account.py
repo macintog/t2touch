@@ -245,6 +245,36 @@ class LocalAccountTests(unittest.TestCase):
         with self.assertRaisesRegex(account.LinuxAccountError, "metadata"):
             self.collect()
 
+    def test_only_the_shadow_group_can_read_the_protected_database(self):
+        gid = self.shadow.stat().st_gid
+        self.shadow.chmod(0o640)
+        with mock.patch.object(account.grp, "getgrnam") as lookup:
+            lookup.return_value = SimpleNamespace(gr_gid=gid)
+            self.collect()
+            lookup.assert_called_with("shadow")
+            lookup.return_value = SimpleNamespace(gr_gid=gid + 1)
+            with self.assertRaisesRegex(account.LinuxAccountError, "metadata"):
+                self.collect()
+            for error in (KeyError("shadow"), OSError("group lookup failed")):
+                lookup.side_effect = error
+                with self.assertRaisesRegex(account.LinuxAccountError, "metadata"):
+                    self.collect()
+
+    def test_no_other_permissions_for_the_shadow_group(self):
+        group = SimpleNamespace(gr_gid=self.shadow.stat().st_gid)
+        with mock.patch.object(account.grp, "getgrnam", return_value=group):
+            for mode in (0o650, 0o660, 0o644, 0o641):
+                self.shadow.chmod(mode)
+                with self.subTest(mode=mode), self.assertRaisesRegex(
+                    account.LinuxAccountError, "metadata"
+                ):
+                    self.collect()
+
+    def test_owner_only_shadow_does_not_require_a_group_lookup(self):
+        with mock.patch.object(account.grp, "getgrnam") as lookup:
+            self.collect()
+            lookup.assert_not_called()
+
     def test_symlinked_database_and_unsafe_home_owner_are_rejected(self):
         original = self.passwd
         link = self.root / "passwd-link"

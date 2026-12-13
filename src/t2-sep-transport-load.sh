@@ -100,7 +100,7 @@ else
     module_arguments+=(enable_identity_provisioning=1 enable_identity_replacement=1)
   fi
 fi
-/usr/bin/modprobe "$module" "${module_arguments[@]}"
+PATH=/usr/sbin:/usr/bin modprobe "$module" "${module_arguments[@]}"
 [[ -e /dev/t2-aks ]] || {
   echo "$module loaded without creating /dev/t2-aks" >&2
   exit 1

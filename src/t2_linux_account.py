@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import grp
 import hashlib
 import os
 import pwd
@@ -212,6 +213,19 @@ def _metadata(info: os.stat_result) -> _FileMetadata:
     )
 
 
+def _private_shadow_permissions(info: os.stat_result) -> bool:
+    permissions = info.st_mode & 0o077
+    if permissions == 0:
+        return True
+    if permissions != 0o040:
+        return False
+    try:
+        # Debian-family systems grant read access to the dedicated shadow group.
+        return info.st_gid == grp.getgrnam("shadow").gr_gid
+    except (KeyError, OSError):
+        return False
+
+
 def _open_account_file(path: Path, *, secret: bool) -> int:
     if not isinstance(path, Path) or not path.is_absolute():
         raise LinuxAccountError("account database path is invalid")
@@ -232,7 +246,7 @@ def _open_account_file(path: Path, *, secret: bool) -> int:
         or info.st_uid != ROOT_UID
         or info.st_nlink != 1
         or info.st_mode & 0o022
-        or (secret and info.st_mode & 0o077)
+        or (secret and not _private_shadow_permissions(info))
         or (not secret and info.st_mode & 0o077) != allowed
         or not 0 < info.st_size <= MAX_ACCOUNT_FILE
     ):
