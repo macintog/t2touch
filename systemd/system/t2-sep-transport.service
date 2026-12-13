@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 [Unit]
 Description=Apple T2 SEP transport for Touch ID
+Wants=t2-biometric-port-refresh.service
 After=local-fs.target t2-biometric-port-refresh.service
 ConditionPathExists=/usr/local/sbin/t2-sep-transport-load
 
 [Service]
 Type=oneshot
+ExecStartPre=/usr/bin/systemctl is-active --quiet t2-biometric-port-refresh.service
 ExecStart=/usr/local/sbin/t2-sep-transport-load
 ExecStop=/usr/local/sbin/t2-sep-transport-unload
 RemainAfterExit=yes

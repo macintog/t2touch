@@ -12,6 +12,9 @@ ExecStop=/usr/local/sbin/t2-bridge-network-prepare restore
 RemainAfterExit=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
+RuntimeDirectory=t2-touchid/network
+RuntimeDirectoryMode=0700
+ReadWritePaths=/run/t2-touchid
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes
@@ -25,3 +28,6 @@ RestrictNamespaces=yes
 RestrictSUIDSGID=yes
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

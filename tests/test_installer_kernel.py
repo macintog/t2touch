@@ -20,6 +20,7 @@ class KernelPrerequisiteTests(unittest.TestCase):
                         ["bash", "-c", '''
 set -euo pipefail
 source "$1"
+is_ubuntu() { return 1; }
 command() {
   if [[ $* == '-v limine-mkinitcpio' ]]; then
     [[ $LIMINE_AVAILABLE == yes ]]
@@ -37,6 +38,63 @@ rebuild_boot_images
                     )
                     self.assertEqual(result.returncode, status, result.stderr)
                     self.assertEqual(result.stdout.strip(), expected)
+
+    def test_smc_backend_requires_patched_macsmc_when_it_claims_app0001(self):
+        for alias, parameters, backend, status in (
+            ("", "", "applesmc", 0),
+            ("acpi*:APP0001:*", "", "", 1),
+            ("acpi*:APP0001:*", "t2_sep_boot_state: publisher", "macsmc_acpi", 0),
+        ):
+            with self.subTest(alias=alias, parameters=parameters):
+                result = subprocess.run(
+                    ["bash", "-euc", '''
+source "$1"
+alias_value=$2
+parameters=$3
+modinfo() {
+  if [[ $3 == -F ]]; then
+    printf '%s\n' "$alias_value"
+  else
+    printf '%s\n' "$parameters"
+  fi
+}
+select_smc_backend 7.3.8-1-t2-noble
+''', "fixture", str(HELPER), alias, parameters],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout.strip(), backend)
+
+    def test_ubuntu_rebuild_uses_initramfs_tools_and_propagates_failure(self):
+        for kernel in ("6.16.2-1-t2-noble", "all"):
+            with self.subTest(kernel=kernel):
+                result = subprocess.run(
+                    ["bash", "-c", '''
+set -euo pipefail
+source "$1"
+is_ubuntu() { return 0; }
+update-initramfs() { echo "update-initramfs $*"; return 7; }
+limine-mkinitcpio() { echo "wrong generator"; }
+rebuild_boot_images "$2"
+''', "fixture", str(HELPER), kernel],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertEqual(result.stdout.strip(), f"update-initramfs -u -k {kernel}")
+
+    def test_ubuntu_does_not_fall_back_to_mkinitcpio(self):
+        result = subprocess.run(
+            ["bash", "-c", '''
+source "$1"
+is_ubuntu() { return 0; }
+command() { [[ $* == '-v mkinitcpio' ]]; }
+mkinitcpio() { echo "wrong generator"; }
+rebuild_boot_images
+''', "fixture", str(HELPER)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
 
     def run_gate(self, result, disk=True, fail_stage=False, active_upgrade=False):
         return subprocess.run(
@@ -303,6 +361,35 @@ record_prepared_transport_update abcdef0123456789 ABCDEF0123456789
             paths[1].write_text("response-received:1\n")
             self.assertEqual(read(), "ambiguous")
 
+    def test_reads_the_macsmc_platform_device_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            attribute = (
+                Path(directory) / "bus/platform/devices/APP0001:00/t2_sep_boot_state"
+            )
+            attribute.parent.mkdir(parents=True)
+            attribute.write_text("response-received:1\n")
+            result = subprocess.run(
+                ["bash", "-euc", 'source "$1"; applesmc_boot_result "$2"',
+                 "fixture", str(HELPER), directory],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(result.stdout.strip(), "response-received:1")
+
+    def test_disabled_macsmc_stops_before_writing_boot_options(self):
+        result = subprocess.run(
+            ["bash", "-euc", '''
+source "$1"
+smc_module=macsmc_acpi
+applesmc_boot_result() { echo disabled; }
+ensure_applesmc_on_disk() { echo staged; }
+enable_applesmc_next_boot() { echo enabled; }
+check_applesmc_prerequisite
+''', "fixture", str(HELPER)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+
     def test_update_preparation_records_recovery_before_retirement(self):
         with tempfile.TemporaryDirectory() as directory:
             uninstall = Path(directory) / "uninstall.sh"
@@ -368,6 +455,7 @@ echo product-ready
                         ["bash", "-c", '''
 set -euo pipefail
 source_dir=unused
+install() { :; }
 running_kernel=test
 prepare_update=$1
 make() { :; }
@@ -499,6 +587,7 @@ prepare_transport_update() {
 set -euo pipefail
 source "$1"
 source_dir=unused
+install() { :; }
 running_kernel=test
 prepare_update=0
 live_transport_matches=0
