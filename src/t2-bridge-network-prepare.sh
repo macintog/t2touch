@@ -10,6 +10,16 @@ config_file=/etc/t2-touchid.conf
 state_dir=/run/t2-touchid
 nm_marker=$state_dir/network-manager-detached
 
+is_t2_network_interface() {
+  local path=/sys/class/net/$1 driver properties
+  driver=$(readlink -f -- "$path/device/driver" 2>/dev/null) || return 1
+  driver=${driver##*/}
+  [[ $driver == cdc_ncm ]] || return 1
+  properties=$(udevadm info -q property -p "$path" 2>/dev/null) || return 1
+  grep -Fxq 'ID_VENDOR_ID=05ac' <<<"$properties" &&
+    grep -Fxq 'ID_MODEL_ID=8233' <<<"$properties"
+}
+
 restore_network_manager() {
   [[ -f $nm_marker ]] || return 0
   [[ $(stat -c '%a:%U:%G' "$nm_marker" 2>/dev/null) == 600:root:root ]] || return 1
@@ -17,7 +27,7 @@ restore_network_manager() {
   (( ${#detached_interfaces[@]} == 1 )) || return 1
   interface=${detached_interfaces[0]}
   [[ $interface =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || return 1
-  if systemctl is-active --quiet NetworkManager.service; then
+  if is_t2_network_interface "$interface" && systemctl is-active --quiet NetworkManager.service; then
     nmcli device set "$interface" managed yes || return 1
   fi
   rm -f -- "$nm_marker"
@@ -45,7 +55,7 @@ host=${hosts[0]}
   echo "T2 Bridge network configuration is invalid" >&2
   exit 1
 }
-peer=$(printf '%s\n' "$host" | python -c '
+peer=$(printf '%s\n' "$host" | python3 -c '
 import ipaddress, sys
 raw = sys.stdin.read()
 if not raw.endswith("\n") or raw[:-1] != raw[:-1].strip():
@@ -60,13 +70,15 @@ print(value.compressed)
 ') || { echo "Configured BridgeOS peer is not an unscoped IPv6 link-local address" >&2; exit 1; }
 
 deadline=$((SECONDS + 30))
-while [[ ! -d /sys/class/net/$interface && $SECONDS -lt $deadline ]]; do
+while (( SECONDS < deadline )) && ! is_t2_network_interface "$interface"; do
   sleep 1
 done
 [[ -d /sys/class/net/$interface ]] || { echo "T2 network interface is unavailable" >&2; exit 1; }
 
-driver=$(basename "$(readlink -f "/sys/class/net/$interface/device/driver" 2>/dev/null)" 2>/dev/null || true)
-[[ $driver == cdc_ncm ]] || { echo "Configured T2 interface does not use cdc_ncm" >&2; exit 1; }
+is_t2_network_interface "$interface" || {
+  echo "Configured T2 interface is not the Apple T2 CDC-NCM controller" >&2
+  exit 1
+}
 
 changed_nm=0
 network_ready=0

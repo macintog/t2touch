@@ -7,7 +7,8 @@
 # pymobiledevice3 is the vendored commit wheel only. The PyPI 11.1.3 wheel
 # has a different digest (6d6da2f7e1f5815efaac7500bbf4ad2c353e1a786f9cf2e5edcc85734f3cbccc).
 
-pymobiledevice3 @ file:vendor/python/pymobiledevice3-11.1.3-py3-none-any.whl \
+# A local wheel path is compatible with Noble's pip 24.0.
+./vendor/python/pymobiledevice3-11.1.3-py3-none-any.whl \
     --hash=sha256:281fb1ff69751004bbc001ad304197b05cb64b51929f4e07cfb494bac6027e07
 
 aiofiles==25.1.0 \

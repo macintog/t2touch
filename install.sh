@@ -51,13 +51,26 @@ source "$source_dir/tools/installer-kernel.sh"
 # shellcheck source=tools/installer-services.sh
 source "$source_dir/tools/installer-services.sh"
 
+smc_module=$(select_smc_backend "$running_kernel") || exit 2
+
+pam_directory=/usr/lib/security
+installer_command=./install-omarchy.sh
+if is_ubuntu; then
+  installer_command='sudo ./install.sh'
+  # shellcheck source=tools/installer-ubuntu.sh
+  source "$source_dir/tools/installer-ubuntu.sh"
+  ubuntu_require_process_fd || exit 2
+  boot_image_tool >/dev/null || { echo "Install initramfs-tools first." >&2; exit 2; }
+  pam_directory=$(ubuntu_pam_directory) || exit 2
+fi
+
 # Build and compare against the running module before changing installed
 # files, configuration, DKMS stamps, or service state. A disk source stamp
 # describes the next load, not the module already resident in this kernel.
 echo "Building the T2 userspace helpers and transport…" >&2
 if ! make -C "$source_dir/src"; then
   echo "make -C src failed for $(uname -r)." >&2
-  echo "Remedy: install matching kernel headers and the C toolchain, then rerun ./install-omarchy.sh." >&2
+  echo "Remedy: install matching kernel headers and the C toolchain, then rerun ${installer_command:-./install-omarchy.sh}." >&2
   exit 2
 fi
 restore_checkout_build_outputs "${SUDO_UID:-}${SUDO_GID:+:${SUDO_GID}}" "$source_dir/src"
@@ -115,7 +128,7 @@ if [[ -d /sys/module/t2_sep_transport ]]; then
         "$verified_installed_transport" || exit $?
     fi
     echo "The running T2 transport differs or cannot be identified; installation stopped." >&2
-    echo "For an identified transport change, run ./install-omarchy.sh --prepare-transport-update, then restart and rerun the installer." >&2
+    echo "For an identified transport change, run ${installer_command:-./install-omarchy.sh} --prepare-transport-update, then restart and rerun the installer." >&2
     exit 2
   fi
   live_transport_matches=1
@@ -164,6 +177,11 @@ if (( ! prepared_installed_upgrade )) && [[ -z $live_srcversion ]] &&
   echo "Recovered a completed installation left by the earlier transport-update workflow." >&2
 fi
 require_t2_hardware || exit $?
+# Cover a preinstalled transport even when the applesmc stage stops for reboot.
+install -d -o root -g root -m 0755 /etc/modprobe.d
+install -o root -g root -m 0644 \
+  "$source_dir/modprobe.d/t2-sep-transport-autoload.conf" \
+  /etc/modprobe.d/t2-sep-transport-autoload.conf
 check_applesmc_prerequisite "$(( active_installed_upgrade || validated_recovery_upgrade || prepared_installed_upgrade || legacy_prepared_upgrade ))" || exit $?
 # Capture units and recovery holds before this run writes files. Do not reuse
 # active_installed_upgrade: that flag requires a matching live transport and
@@ -450,7 +468,7 @@ install -o root -g root -m 0644 \
   "$source_dir/polkit/org.t2linux.touchid.policy" \
   /usr/share/polkit-1/actions/org.t2linux.touchid.policy
 
-python -m venv "$target_dir/.venv"
+python3 -m venv "$target_dir/.venv"
 requirements_stamp=$target_dir/.requirements.sha256
 requirements_hash=$(
   sha256sum \
@@ -481,7 +499,7 @@ install -o root -g root -m 0755 \
   /usr/local/sbin/t2-pam-fingerprint-prompt
 install -o root -g root -m 0755 \
   "$source_dir/src/pam_t2touch_action_prompt.so" \
-  /usr/lib/security/pam_t2touch_action_prompt.so
+  "$pam_directory/pam_t2touch_action_prompt.so"
 install -o root -g root -m 0644 "$source_dir/src/t2_sep_transport.ko" /usr/local/lib/t2-touchid/t2_sep_transport.ko
 install -o root -g root -m 0755 "$source_dir/src/t2-keybag-load.sh" /usr/local/sbin/t2-keybag-load
 install -o root -g root -m 0700 "$source_dir/src/t2-keybag-unlock.sh" /usr/local/sbin/t2-keybag-unlock
@@ -567,10 +585,6 @@ printf '[Service]\nBindReadOnlyPaths=%s\nEnvironment=SUDO_UID=%s\n' \
   >/etc/systemd/system/t2-touchid-adaptive-sync.service.d/05-account-home.conf
 chmod 0644 \
   /etc/systemd/system/t2-touchid-adaptive-sync.service.d/05-account-home.conf
-install -d -o root -g root -m 0755 /etc/modprobe.d
-install -o root -g root -m 0644 \
-  "$source_dir/modprobe.d/t2-sep-transport-autoload.conf" \
-  /etc/modprobe.d/t2-sep-transport-autoload.conf
 # Do NOT force register_ool=1 / probe_capabilities=1 here. Those apply to
 # EVERY load including the early PCI-modalias auto-load (before bridgeOS is
 # ready): the capability probe can time out and leave an unusable early owner.
@@ -596,12 +610,8 @@ if [[ $identity_replacement == 1 ]]; then
 fi
 printf '%s\n' "$module_options" >/etc/modprobe.d/t2-sep-transport.conf
 chmod 0644 /etc/modprobe.d/t2-sep-transport.conf
-{
-  printf 'options applesmc t2_sep_boot_state=1 t2_sep_epoch_major=%s t2_sep_epoch_minor=%s\n' \
-    "$sep_epoch_major" "$sep_epoch_minor"
-  printf 'softdep t2_sep_transport pre: applesmc\n'
-} >/etc/modprobe.d/t2-sep-boot-state.conf
-chmod 0644 /etc/modprobe.d/t2-sep-boot-state.conf
+# Persist the selected publisher through /etc/modprobe.d/t2-sep-boot-state.conf.
+write_applesmc_boot_options "$sep_epoch_major" "$sep_epoch_minor"
 
 install -d -o "$target_user" -g "$target_gid" -m 0755 "$target_home/.config/systemd/user"
 install -o "$target_user" -g "$target_gid" -m 0644 \
@@ -650,7 +660,7 @@ if command -v dkms >/dev/null 2>&1; then
     if [[ -z $dkms_state ]]; then
       if ! dkms add -m t2-sep-transport -v 0.1.0; then
         echo "t2-sep-transport DKMS add failed for $running_kernel." >&2
-        echo "Remedy: install dkms and matching kernel headers, then rerun ./install-omarchy.sh." >&2
+        echo "Remedy: install dkms and matching kernel headers, then rerun ${installer_command:-./install-omarchy.sh}." >&2
         rollback_units_after_dkms_failure /etc/systemd/system /etc/systemd/sleep.conf.d
         exit 2
       fi
@@ -658,7 +668,7 @@ if command -v dkms >/dev/null 2>&1; then
     if ! dkms build --force -m t2-sep-transport -v 0.1.0 -k "$running_kernel" ||
        ! dkms install --force -m t2-sep-transport -v 0.1.0 -k "$running_kernel"; then
       echo "t2-sep-transport DKMS build/install failed for $running_kernel." >&2
-      echo "Remedy: install matching kernel headers for $running_kernel, then rerun ./install-omarchy.sh." >&2
+      echo "Remedy: install matching kernel headers for $running_kernel, then rerun ${installer_command:-./install-omarchy.sh}." >&2
       rollback_units_after_dkms_failure /etc/systemd/system /etc/systemd/sleep.conf.d
       exit 2
     fi
@@ -736,7 +746,11 @@ if [[ $authority_mode == linux-native ]]; then
     echo "Touch ID setup did not become ready; run sudo t2-touchid-doctor." >&2
     exit 2
   }
-  "$source_dir/tools/install-pam.sh"
+  if is_ubuntu; then
+    echo "Ubuntu PAM integration is manual after standalone fingerprint verification."
+  else
+    "$source_dir/tools/install-pam.sh"
+  fi
   echo
   if [[ ${T2TOUCH_OMARCHY_WRAPPER:-0} == 1 ]]; then
     echo "t2touch userspace is installed. Finish the Omarchy logout step before enrolling."

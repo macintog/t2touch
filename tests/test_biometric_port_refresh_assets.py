@@ -40,6 +40,11 @@ class BiometricPortRefreshAssetTests(unittest.TestCase):
         )
 
         self.assertIn("After=local-fs.target t2-biometric-port-refresh.service", transport)
+        self.assertIn("Wants=t2-biometric-port-refresh.service", transport)
+        self.assertIn(
+            "ExecStartPre=/usr/bin/systemctl is-active --quiet t2-biometric-port-refresh.service",
+            transport,
+        )
 
     def test_network_helper_is_private_and_configuration_driven(self):
         helper = (ROOT / "src/t2-bridge-network-prepare.sh").read_text(
@@ -49,6 +54,10 @@ class BiometricPortRefreshAssetTests(unittest.TestCase):
         self.assertIn("T2_TOUCHID_INTERFACE", helper)
         self.assertIn("T2_TOUCHID_HOST", helper)
         self.assertIn('driver == cdc_ncm', helper)
+        self.assertIn("ID_VENDOR_ID=05ac", helper)
+        self.assertIn("ID_MODEL_ID=8233", helper)
+        self.assertLess(helper.index('is_t2_network_interface "$interface" ||'),
+                        helper.index('nmcli device set "$interface" managed no'))
         self.assertIn('nmcli device set "$interface" managed no', helper)
         self.assertIn("ipaddress.IPv6Address", helper)
         self.assertIn("value.is_link_local", helper)

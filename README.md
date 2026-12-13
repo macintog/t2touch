@@ -211,6 +211,8 @@ fprintd starts.
 - An active local desktop session for the account that will use Touch ID
 - Secure Boot configuration that permits the locally built DKMS module
 
+For the experimental Ubuntu path, see [Ubuntu bring-up](docs/UBUNTU.md).
+
 The Omarchy installer installs `base-devel`, `dkms`, `fprintd`, Python, and
 the headers matching the running kernel through `omarchy pkg add`. It detects
 the Apple T2 network interface, creates an encrypted Linux-owned identity

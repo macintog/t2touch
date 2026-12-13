@@ -32,14 +32,55 @@ require_t2_hardware() {
   return 1
 }
 
+select_smc_backend() {
+  local kernel=$1
+  if modinfo -k "$kernel" -F alias macsmc_acpi 2>/dev/null |
+      grep -Fq 'APP0001'; then
+    if ! modinfo -k "$kernel" -p macsmc_acpi 2>/dev/null |
+        grep -q '^t2_sep_boot_state:'; then
+      echo "Kernel $kernel has a macsmc_acpi driver for APP0001 without the T2Touch publisher." >&2
+      echo "Install the publisher-enabled macsmc kernel package before continuing." >&2
+      return 1
+    fi
+    printf '%s\n' macsmc_acpi
+  else
+    printf '%s\n' applesmc
+  fi
+}
+
+is_ubuntu() (
+  # Use the host identity, independent of tools left over from other distros.
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  [[ ${ID:-} == ubuntu ]]
+)
+
+boot_image_tool() {
+  if is_ubuntu; then
+    command -v update-initramfs >/dev/null 2>&1 || return 1
+    printf '%s\n' update-initramfs
+  elif command -v limine-mkinitcpio >/dev/null 2>&1; then
+    printf '%s\n' limine-mkinitcpio
+  elif command -v mkinitcpio >/dev/null 2>&1; then
+    printf '%s\n' mkinitcpio
+  else
+    return 1
+  fi
+}
+
 rebuild_boot_images() {
+  local tool
+  tool=$(boot_image_tool) || {
+    echo "No supported boot image generator is available." >&2
+    return 1
+  }
   # Omarchy's mkinitcpio wrapper prompts to redirect here. Use the supported
   # UKI generator directly instead of feeding answers into an interactive hook.
-  if command -v limine-mkinitcpio >/dev/null 2>&1; then
-    limine-mkinitcpio
-  else
-    mkinitcpio -P
-  fi
+  case $tool in
+    update-initramfs) update-initramfs -u -k "${1:-$(uname -r)}" ;;
+    limine-mkinitcpio) limine-mkinitcpio ;;
+    mkinitcpio) mkinitcpio -P ;;
+  esac
 }
 
 # Exit 3 is an expected stop: a reboot is required before the installer can
@@ -67,12 +108,13 @@ stage_applesmc_prerequisite() {
   local running_kernel dkms_source dkms_stamp source_hash
   local disk_module dkms_state
 
-  for command in dkms depmod mkinitcpio modinfo; do
+  for command in dkms depmod modinfo; do
     command -v "$command" >/dev/null 2>&1 || {
       echo "Cannot stage the T2 boot prerequisite: $command is unavailable." >&2
       return 1
     }
   done
+  boot_image_tool >/dev/null || { echo "No supported boot image generator is available." >&2; return 1; }
   running_kernel=$(uname -r)
   if [[ ! -d /usr/lib/modules/$running_kernel/build ]]; then
     echo "Cannot stage the T2 boot prerequisite: headers for $running_kernel are unavailable." >&2
@@ -99,25 +141,25 @@ stage_applesmc_prerequisite() {
   if [[ -z $dkms_state ]]; then
     dkms add -m "$package_name" -v "$package_version" || {
       echo "applesmc-t2touch DKMS add failed." >&2
-      echo "Remedy: install dkms and matching kernel headers, then rerun ./install-omarchy.sh." >&2
+      echo "Remedy: install dkms and matching kernel headers, then rerun ${installer_command:-./install-omarchy.sh}." >&2
       return 1
     }
   fi
   dkms build --force -m "$package_name" -v "$package_version" \
     -k "$running_kernel" || {
     echo "applesmc-t2touch DKMS build failed for $running_kernel." >&2
-    echo "Remedy: install matching kernel headers, then rerun ./install-omarchy.sh." >&2
+    echo "Remedy: install matching kernel headers, then rerun ${installer_command:-./install-omarchy.sh}." >&2
     return 1
   }
   dkms install --force -m "$package_name" -v "$package_version" \
     -k "$running_kernel" || {
     echo "applesmc-t2touch DKMS install failed for $running_kernel." >&2
-    echo "Remedy: install matching kernel headers, then rerun ./install-omarchy.sh." >&2
+    echo "Remedy: install matching kernel headers, then rerun ${installer_command:-./install-omarchy.sh}." >&2
     return 1
   }
   printf '%s\n' "$source_hash" >"$dkms_stamp" || return 1
   chmod 0644 "$dkms_stamp" || return 1
-  write_applesmc_boot_options || return 1
+  write_applesmc_boot_options 1 0 || return 1
   depmod -a "$running_kernel" || return 1
   disk_module=$(modinfo -k "$running_kernel" -n applesmc 2>/dev/null || true)
   if [[ $disk_module != /lib/modules/$running_kernel/updates/dkms/applesmc.ko* &&
@@ -127,30 +169,33 @@ stage_applesmc_prerequisite() {
     echo "The staged applesmc replacement did not become the selected on-disk module." >&2
     return 1
   fi
-  rebuild_boot_images || return 1
+  rebuild_boot_images "$running_kernel" || return 1
 }
 
 write_applesmc_boot_options() {
-  cat >/etc/modprobe.d/t2-sep-boot-state.conf <<'EOF' || return 1
-options applesmc t2_sep_boot_state=1 t2_sep_epoch_major=1 t2_sep_epoch_minor=0
-softdep t2_sep_transport pre: applesmc
-EOF
+  local module=${smc_module:-applesmc} major=${1:-1} minor=${2:-0}
+  {
+    printf 'options %s t2_sep_boot_state=1 t2_sep_epoch_major=%s t2_sep_epoch_minor=%s\n' \
+      "$module" "$major" "$minor"
+    printf 'softdep t2_sep_transport pre: %s\n' "$module"
+  } >/etc/modprobe.d/t2-sep-boot-state.conf || return 1
   chmod 0644 /etc/modprobe.d/t2-sep-boot-state.conf || return 1
 }
 
 enable_applesmc_next_boot() {
-  write_applesmc_boot_options || return 1
+  write_applesmc_boot_options 1 0 || return 1
   rebuild_boot_images || return 1
 }
 
 # Read the result attribute, never the module's enable flag. APP0001 is
-# the ACPI SMC identity; older driver layouts expose a platform device.
+# the ACPI SMC identity. macsmc exposes the attribute on its platform device.
 # shellcheck disable=SC2120 # The optional root argument is for tests.
 applesmc_boot_result() {
   local sys_root=${1:-/sys} path
   local -a results=()
   for path in "$sys_root"/bus/acpi/devices/APP0001:*/t2_sep_boot_state \
-    "$sys_root"/bus/platform/devices/applesmc*/t2_sep_boot_state; do
+    "$sys_root"/bus/platform/devices/applesmc*/t2_sep_boot_state \
+    "$sys_root"/bus/platform/devices/APP0001:*/t2_sep_boot_state; do
     [[ -e $path ]] || continue
     [[ -r $path ]] || { printf '%s\n' unavailable; return; }
     local value
@@ -167,6 +212,17 @@ applesmc_boot_result() {
 }
 
 ensure_applesmc_on_disk() {
+  if [[ ${smc_module:-applesmc} == macsmc_acpi ]]; then
+    local expected running
+    expected=$(modinfo -k "$(uname -r)" -F srcversion macsmc_acpi) || return 2
+    running=$(cat /sys/module/macsmc_acpi/srcversion) || return 2
+    if [[ -z $expected || $expected != "$running" ]]; then
+      echo "The running macsmc publisher does not match the selected on-disk module." >&2
+      return 2
+    fi
+    return 0
+  fi
+
   # A resident replacement can outlive DKMS removal. Restore the next-boot
   # module even if this session already published boot state successfully.
   if ! modinfo -k "$(uname -r)" -p applesmc 2>/dev/null |
@@ -206,10 +262,14 @@ check_applesmc_prerequisite() {
       return 3
       ;;
     absent|disabled)
+      if [[ ${smc_module:-applesmc} == macsmc_acpi ]]; then
+        echo "The macsmc publisher must report a valid boot-policy response before installation." >&2
+        return 2
+      fi
       ensure_applesmc_on_disk || return 2
       enable_applesmc_next_boot || return 2
-      echo "Restart when convenient, then rerun ./install-omarchy.sh." >&2
-      emit_next_step "Restart when convenient, then rerun ./install-omarchy.sh."
+      echo "Restart when convenient, then rerun ${installer_command:-./install-omarchy.sh}." >&2
+      emit_next_step "Restart when convenient, then rerun ${installer_command:-./install-omarchy.sh}."
       return 3
       ;;
     *)
@@ -254,8 +314,8 @@ prepare_transport_update() {
   "$source_dir/uninstall.sh" || return 2
   ensure_applesmc_on_disk || return 2
   enable_applesmc_next_boot || return 2
-  echo "Transport update prepared. Restart, then rerun ./install-omarchy.sh." >&2
-  emit_next_step "Restart, then rerun ./install-omarchy.sh."
+  echo "Transport update prepared. Restart, then rerun ${installer_command:-./install-omarchy.sh}." >&2
+  emit_next_step "Restart, then rerun ${installer_command:-./install-omarchy.sh}."
   return 3
 }
 

@@ -12,6 +12,13 @@ fi
 source_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 # shellcheck source=tools/installer-kernel.sh
 source "$source_dir/tools/installer-kernel.sh"
+pam_directory=/usr/lib/security
+if is_ubuntu; then
+  # shellcheck source=tools/installer-ubuntu.sh
+  source "$source_dir/tools/installer-ubuntu.sh"
+  pam_directory=$(ubuntu_pam_directory) || exit 2
+  boot_image_tool >/dev/null || { echo "Install initramfs-tools first." >&2; exit 2; }
+fi
 target_user=
 target_home=
 target_uid=
@@ -74,7 +81,7 @@ for file in /etc/systemd/system/{fprintd,t2-native-first-run,t2-touchid-adaptive
   /etc/systemd/system/t2-bridge-network-ready@.service \
   /usr/local/bin/t2touch \
   /usr/local/sbin/t2-touchid-{status,list,count,verify} \
-  /usr/lib/security/pam_t2touch_action_prompt.so \
+  "$pam_directory/pam_t2touch_action_prompt.so" \
   /usr/local/sbin/{t2-aks-tool,t2-keybag-load,t2-keybag-unlock,t2-pam-unlock,t2-pam-fingerprint-ready,t2-pam-fingerprint-prompt,t2-credential-unlock,t2-biometric-ready,t2-biometric-port-refresh,t2-bridge-network-prepare,t2-bridge-network-ready,t2-sep-transport-load,t2-sep-transport-unload,t2-sep-prerequisite-ready,t2-fprintd-enroll-tui-launch,t2-touchid-delete,t2-touchid-purge,t2-touchid-doctor,t2-touchid-inventory,t2-touchid-identities,t2-touchid-provision-catacomb,t2-touchid-identify-finger,t2-touchid-manage,t2-touchid-baseline,t2-acm-preflight,t2-touchid-enroll,t2-touchid-user-map,t2-native-authority-rebind,t2-touchid-user-broker-gate,t2-touchid-fprint-status,t2-touchid-fprint-enrollment-gate,t2-touchid-post-reboot,t2-fprint-enrollment-worker,t2-fprint-delete-worker} \
   /etc/systemd/system/{fprintd,t2-native-first-run,t2-biometric-ready,t2-touchid-post-reboot,t2-touchid-adaptive-sync}.service.d/90-native-recovery.conf \
   /etc/systemd/system/fprintd.service.d/05-account-home.conf \
@@ -117,7 +124,9 @@ systemctl reload dbus.service 2>/dev/null || true
 if command -v depmod >/dev/null 2>&1; then
   depmod -a "$(uname -r)"
 fi
-if command -v limine-mkinitcpio >/dev/null 2>&1 || command -v mkinitcpio >/dev/null 2>&1; then
+if is_ubuntu; then
+  rebuild_boot_images all
+elif boot_image_tool >/dev/null; then
   rebuild_boot_images
 fi
 

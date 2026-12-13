@@ -32,7 +32,7 @@ class ProvenanceLockTests(unittest.TestCase):
         lock = [
             Requirement(line.rstrip(" \\"))
             for line in (ROOT / "requirements-hashed.txt").read_text().splitlines()
-            if line and not line.startswith(("#", " ", "\t"))
+            if line and not line.startswith(("#", " ", "\t", "./vendor/python/"))
         ]
         for version in ("3.12", "3.14"):
             environment = {
@@ -98,7 +98,7 @@ class ProvenanceLockTests(unittest.TestCase):
         self.assertIn("cryptography==50.0.1", hashed)
         self.assertIn("construct==2.10.70", hashed)
         self.assertIn(
-            "pymobiledevice3 @ file:vendor/python/pymobiledevice3-11.1.3-py3-none-any.whl",
+            "./vendor/python/pymobiledevice3-11.1.3-py3-none-any.whl",
             hashed,
         )
         self.assertIn(f"--hash=sha256:{WHEEL_SHA256}", hashed)
